@@ -1,0 +1,108 @@
+# Deployment
+
+How openCal gets onto a Raspberry Pi and stays up to date. There are two ways: a ready-made SD card image for families, and an install over SSH for developers. Both use the same bundle, `deploy/pi/install.sh` and the same two services. The install scripts are not written yet, and this is the design they will follow (issue #74). The polkit and udev rules they install are already there. The diagrams are pages 15 to 17 of `diagrams/opencal.drawio`.
+
+## On the Pi
+
+| Path or unit | What |
+|---|---|
+| `/opt/opencal/releases/<id>/` | One release: `deploy/` and its own `venv/` with openCal installed. The id is the UTC date and time and the git commit. |
+| `/opt/opencal/current`, `previous` | Links to the running release and the one before. Only these two are kept. |
+| `/var/lib/opencal/` | `opencal.db`, `secret.key` (mode `0600`) and `backups/`. Owned by `opencal`, mode `0700`. Never inside a release or the image. |
+| `opencal.service` | The server as user `opencal`, on `127.0.0.1:8000` only, with `OPENCAL_DATA_DIR=/var/lib/opencal`. Restarts on failure. |
+| `opencal-kiosk.service` | `cage -- chromium --kiosk http://127.0.0.1:8000/?kiosk` on tty1 as user `opencal-kiosk`. It waits for `GET /api/status`, then starts, and restarts if it stops. The `?kiosk` tells the screen it can't open a second window, so Proton's human check is offered on a phone only. |
+
+Two users keep the browser away from secrets. `opencal` runs the server, owns the data dir and the key, and is the one member of the `opencal` group that the polkit rules check. `opencal-kiosk` runs cage and Chromium and can't read `/var/lib/opencal`. The login user is only for SSH and is never used by openCal.
+
+## The bundle
+
+`make bundle` builds `opencal-<id>.tar.gz`, which holds everything the Pi needs, so installing never downloads anything and works before the wall has Wi-Fi. Wi-Fi is set up afterwards, in the app.
+
+| Part | What |
+|---|---|
+| `RELEASE`, `BUNDLE` | The release id, and what the bundle was built for: Raspberry Pi OS bookworm, arm64, its Python version. |
+| `deploy/` | The Pi files: `install.sh`, both services, the polkit and udev rules. |
+| `wheels/` | openCal, with the frontend built into it, and every Python dependency as arm64 wheels. `pip install --no-index` reads only these. |
+| `debs/` | `python3-venv`, `cage`, Chromium and their dependencies, as a local apt repository. apt is pointed at it alone. |
+
+It is built in Docker (arm64, Raspberry Pi OS bookworm), on the dev machine only. Docker is never needed on the Pi. `install.sh` refuses a bundle built for another architecture or Python version, with a plain message, instead of half installing it.
+
+## Image for families
+
+1. Download `opencal-<version>.img.xz` from the GitHub release.
+2. Flash it with Raspberry Pi Imager (Use custom). Wi-Fi, SSH and a user can be set in Imager, and all three are optional.
+3. Put the card in the Pi with the touchscreen attached and turn it on.
+
+The first boot grows the card and restarts once. Then the wall opens Connect to Wi-Fi if there is no cable and no Wi-Fi, then Set your location, then first run. No laptop is needed. The image holds no key, no database and no Wi-Fi password, so every wall makes its own key the first time the server starts.
+
+In the image SSH is off and the `opencal-admin` user has a locked password. Raspberry Pi OS normally keeps Wi-Fi switched off until a country is chosen, so the image starts with the radio on and the world regulatory domain, which is allowed everywhere, so Connect to Wi-Fi can scan straight away. To update an image install, flash the new image, or turn on SSH in Imager and use `make deploy`.
+
+Building the image: `make image` (`deploy/pi/image/build-image.sh`) runs `pi-gen`, pinned to a Raspberry Pi OS release tag, in Docker on Raspberry Pi OS Lite (64-bit), stages 0 to 2, then `deploy/pi/image/stage-opencal`, which copies the bundle in and runs `install.sh --image`. Docker is needed only on the machine that builds the image, never on the Pi. The build fails if the image has a data dir, a key or a Wi-Fi password in it.
+
+## Install over SSH (developers)
+
+1. Flash **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager. Set the hostname (`opencal`), user, time zone, and turn on SSH. Setting Wi-Fi here is optional.
+2. Boot the Pi with the touchscreen attached.
+3. From the dev machine: `make deploy PI=user@opencal.local`. This runs `make bundle`, copies the bundle over SSH, unpacks it in `/tmp` and runs `sudo deploy/pi/install.sh`.
+
+`install.sh` on the Pi:
+
+- checks the bundle matches the Pi, then installs `python3-venv`, `cage` and Chromium from `debs/` if they are missing
+- creates the `opencal` and `opencal-kiosk` users and the `opencal` group, once
+- copies the release into `/opt/opencal/releases/<id>` and builds its venv from `wheels/`
+- installs both units, the polkit rules `50-opencal-network.rules` and `51-opencal-timezone.rules`, the udev rule `99-opencal-usb.rules` and `/media/opencal`
+- turns off console blanking (`consoleblank=0`); cage has no idle manager, so the screen stays on
+- backs up `opencal.db` into `backups/`, then points `current` at the new release and `previous` at the old one
+- restarts `opencal` and waits up to 30 seconds for `GET /api/status`
+- if it answers, restarts the kiosk and deletes older releases; if not, it switches back, restores the backup and exits with an error
+
+Nothing is downloaded on the Pi, so a deploy works with the wall offline.
+
+## Updating and rolling back
+
+`make deploy` again. The install script is safe to re-run: it skips what is already there, never touches the key, and migrations run at startup.
+
+`sudo /opt/opencal/current/deploy/pi/rollback.sh` switches `current` back to `previous`, restores the database from just before that deploy (keeping the newer one as `opencal.db.rolled-back`), and restarts both services. The backup is there because a newer release may have changed the database. Calendars sync again, so only settings and local changes made since the deploy are lost.
+
+## Wi-Fi on the wall
+
+When the wall has no calendars yet and no network (no cable and no Wi-Fi), it opens Connect to Wi-Fi before anything else. Pick a network, type its password on the on-screen keyboard or a real keyboard, and the wall joins it, checks the internet and waits for the clock to be set. A plugged in cable skips the step, and Skip for now goes to first run without Wi-Fi, where a calendar can still be imported from a USB stick. Later, Settings, Device, Wi-Fi changes or forgets the network.
+
+This uses NetworkManager, which Raspberry Pi OS uses since Bookworm. To try it by hand on the Pi: `nmcli device wifi list`.
+
+## Adding calendars before LAN admin exists (V1)
+
+From a laptop on the same network:
+
+```
+ssh -L 8000:127.0.0.1:8000 user@opencal.local
+```
+
+Then open `http://localhost:8000` and use Settings to paste share links, import calendar files or sign in to Proton. Nothing is exposed to the LAN. All of these can also be done on the wall itself with the on-screen keyboard.
+
+## Updating
+
+`make deploy` again. The install script is safe to re-run: it keeps the data dir and the key, applies migrations at startup, and restarts the services. Each deploy keeps the previous release in `~/opencal/releases/`, and `deploy/pi/rollback.sh` switches back to it.
+
+## Optional: Docker
+
+A `Dockerfile` may be added for people who already run Docker. The Pi install never depends on it.
+
+## Night mode and the screen
+
+The theme turns dark at sunset. Turning the backlight off on a schedule depends on the screen and is a later option.
+
+## Troubleshooting
+
+| Problem | Check |
+|---|---|
+| Black screen | `systemctl status opencal-kiosk`, then `journalctl -u opencal-kiosk` |
+| A deploy said rolled back | `journalctl -u opencal` for why the new release didn't start |
+| "Offline" on screen | `systemctl status opencal`, and the network |
+| Wi-Fi list is empty or Connect fails at once | `nmcli general status`, and that `/etc/polkit-1/rules.d/50-opencal-network.rules` is there |
+| A USB stick never shows up | `ls /media/opencal`, then `journalctl -t systemd-mount` |
+| A calendar shows a sync error | Settings, then People and calendars. The message there is safe to share. |
+| Wrong times | The location in Settings, Device (it sets the time zone), `timedatectl` on the Pi, and that `/etc/polkit-1/rules.d/51-opencal-timezone.rules` is there |
+
+---
+_Source: [docs/deployment.md](https://github.com/rcamacho11/openCal/blob/main/docs/deployment.md). Edit it there, then run `make wiki`._
